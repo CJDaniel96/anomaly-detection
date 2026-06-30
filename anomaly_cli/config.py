@@ -34,6 +34,11 @@ class DataConfig:
     abnormal_dir: Optional[str] = "abnormal"
     normal_test_dir: Optional[str] = None
     mask_dir: Optional[str] = None
+    normal_split_ratio: float = 0.2
+    test_split_mode: str = "from_dir"
+    test_split_ratio: float = 0.2
+    val_split_mode: str = "from_test"
+    val_split_ratio: float = 0.5
 
     # --- mvtec back-end --------------------------------------------------
     mvtec_root: str = "datasets/MVTecAD"
@@ -61,3 +66,4 @@ class RunConfig:
     ckpt: Optional[str] = None
     output_dir: Optional[str] = None
     num_samples: int = 12
+    save_all_abnormal: bool = False

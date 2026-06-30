@@ -52,6 +52,21 @@ NormalTestOpt = Annotated[Optional[str], typer.Option(
     "--normal-test-dir", help="Optional sub-dir of normal images reserved for testing.")]
 MaskOpt = Annotated[Optional[str], typer.Option(
     "--mask-dir", help="Optional sub-dir of ground-truth masks (enables pixel metrics).")]
+NormalSplitRatioOpt = Annotated[float, typer.Option(
+    "--normal-split-ratio",
+    help="Folder only: fraction of normal train images sampled for test when no normal_test_dir exists.")]
+TestSplitModeOpt = Annotated[str, typer.Option(
+    "--test-split-mode",
+    help="Folder only: anomalib test split mode: from_dir | synthetic | none.")]
+TestSplitRatioOpt = Annotated[float, typer.Option(
+    "--test-split-ratio",
+    help="Folder only: fraction used when normal test images must be sampled from training data.")]
+ValSplitModeOpt = Annotated[str, typer.Option(
+    "--val-split-mode",
+    help="Folder only: anomalib validation split mode: from_test | same_as_test | from_train | synthetic | none.")]
+ValSplitRatioOpt = Annotated[float, typer.Option(
+    "--val-split-ratio",
+    help="Folder only: fraction used when validation data is sampled from test/train.")]
 
 # mvtec back-end
 MvtecRootOpt = Annotated[str, typer.Option("--mvtec-root", help="MVTec AD root (mvtec back-end).")]
@@ -77,6 +92,9 @@ OutputOpt = Annotated[Optional[str], typer.Option(
     "--output-dir", "-o", help="Where charts are written (default: <results-dir>/charts).")]
 SamplesOpt = Annotated[int, typer.Option(
     "--num-samples", "-n", help="Number of images in the qualitative gallery.")]
+SaveAllAbnormalOpt = Annotated[bool, typer.Option(
+    "--save-all-abnormal/--no-save-all-abnormal",
+    help="Also write one result image per abnormal sample under <output-dir>/abnormal_results.")]
 
 
 # --------------------------------------------------------------------------- #
@@ -103,6 +121,11 @@ def _make_config(**kwargs) -> RunConfig:
         abnormal_dir=kwargs["abnormal_dir"],
         normal_test_dir=kwargs["normal_test_dir"],
         mask_dir=kwargs["mask_dir"],
+        normal_split_ratio=kwargs["normal_split_ratio"],
+        test_split_mode=kwargs["test_split_mode"],
+        test_split_ratio=kwargs["test_split_ratio"],
+        val_split_mode=kwargs["val_split_mode"],
+        val_split_ratio=kwargs["val_split_ratio"],
         mvtec_root=kwargs["mvtec_root"],
         category=kwargs["category"],
         batch_size=kwargs["batch_size"],
@@ -120,6 +143,7 @@ def _make_config(**kwargs) -> RunConfig:
         ckpt=kwargs.get("ckpt"),
         output_dir=kwargs.get("output_dir"),
         num_samples=kwargs.get("num_samples", 12),
+        save_all_abnormal=kwargs.get("save_all_abnormal", False),
     )
 
 
@@ -169,6 +193,11 @@ def train(
     abnormal_dir: AbnormalOpt = "abnormal",
     normal_test_dir: NormalTestOpt = None,
     mask_dir: MaskOpt = None,
+    normal_split_ratio: NormalSplitRatioOpt = 0.2,
+    test_split_mode: TestSplitModeOpt = "from_dir",
+    test_split_ratio: TestSplitRatioOpt = 0.2,
+    val_split_mode: ValSplitModeOpt = "from_test",
+    val_split_ratio: ValSplitRatioOpt = 0.5,
     mvtec_root: MvtecRootOpt = "datasets/MVTecAD",
     category: CategoryOpt = None,
     image_size: ImageSizeOpt = None,
@@ -183,6 +212,7 @@ def train(
         "--visualize/--no-visualize",
         help="Also render validation charts once training finishes.")] = True,
     num_samples: SamplesOpt = 12,
+    save_all_abnormal: SaveAllAbnormalOpt = False,
 ) -> None:
     """Train a detector, run the test split and write a checkpoint."""
     from . import runner
@@ -226,6 +256,11 @@ def validate(
     abnormal_dir: AbnormalOpt = "abnormal",
     normal_test_dir: NormalTestOpt = None,
     mask_dir: MaskOpt = None,
+    normal_split_ratio: NormalSplitRatioOpt = 0.2,
+    test_split_mode: TestSplitModeOpt = "from_dir",
+    test_split_ratio: TestSplitRatioOpt = 0.2,
+    val_split_mode: ValSplitModeOpt = "from_test",
+    val_split_ratio: ValSplitRatioOpt = 0.5,
     mvtec_root: MvtecRootOpt = "datasets/MVTecAD",
     category: CategoryOpt = None,
     image_size: ImageSizeOpt = None,
@@ -267,6 +302,11 @@ def visualize(
     abnormal_dir: AbnormalOpt = "abnormal",
     normal_test_dir: NormalTestOpt = None,
     mask_dir: MaskOpt = None,
+    normal_split_ratio: NormalSplitRatioOpt = 0.2,
+    test_split_mode: TestSplitModeOpt = "from_dir",
+    test_split_ratio: TestSplitRatioOpt = 0.2,
+    val_split_mode: ValSplitModeOpt = "from_test",
+    val_split_ratio: ValSplitRatioOpt = 0.5,
     mvtec_root: MvtecRootOpt = "datasets/MVTecAD",
     category: CategoryOpt = None,
     image_size: ImageSizeOpt = None,
@@ -278,6 +318,7 @@ def visualize(
     seed: SeedOpt = None,
     output_dir: OutputOpt = None,
     num_samples: SamplesOpt = 12,
+    save_all_abnormal: SaveAllAbnormalOpt = False,
 ) -> None:
     """Generate validation charts (ROC, PR, histogram, confusion, gallery)."""
     from . import runner
@@ -300,6 +341,7 @@ def visualize(
         model_name=cfg.model,
         output_dir=out_dir,
         num_samples=cfg.num_samples,
+        save_all_abnormal=cfg.save_all_abnormal,
     )
 
 
@@ -316,11 +358,13 @@ def _render_charts(*, cfg, engine, model, datamodule, output_dir: str) -> None:
         model_name=cfg.model,
         output_dir=output_dir,
         num_samples=cfg.num_samples,
+        save_all_abnormal=cfg.save_all_abnormal,
     )
 
 
 def _render_charts_from_predictions(
-    *, predictions, threshold, model_name, output_dir: str, num_samples: int
+    *, predictions, threshold, model_name, output_dir: str, num_samples: int,
+    save_all_abnormal: bool = False,
 ) -> None:
     from . import charts
 
@@ -330,13 +374,14 @@ def _render_charts_from_predictions(
         threshold=threshold,
         num_samples=num_samples,
         model_name=model_name,
+        save_all_abnormal=save_all_abnormal,
     )
 
     table = Table(title="Validation charts", header_style="bold cyan")
     table.add_column("metric")
     table.add_column("value", justify="right")
     for key in ("image_AUROC", "image_AP", "pixel_AUROC", "image_threshold",
-                "num_images", "num_normal", "num_anomalous"):
+                "num_images", "num_normal", "num_anomalous", "num_abnormal_saved"):
         value = summary.get(key)
         if value is None:
             continue

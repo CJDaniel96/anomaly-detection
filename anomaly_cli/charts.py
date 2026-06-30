@@ -19,9 +19,13 @@ prediction batches, so it works identically for every model.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+
+os.environ.setdefault("MPLCONFIGDIR", str(Path(tempfile.gettempdir()) / "anomaly-cli-matplotlib"))
 
 import matplotlib
 
@@ -243,6 +247,24 @@ def _resize_map(amap: np.ndarray, hw: tuple[int, int]) -> np.ndarray:
     return a
 
 
+def _load_record_image(rec: ImageRecord) -> np.ndarray:
+    from PIL import Image
+
+    if rec.path and Path(rec.path).exists():
+        return np.asarray(Image.open(rec.path).convert("RGB"))
+    if rec.anomaly_map is not None:
+        return np.squeeze(rec.anomaly_map)
+    return np.zeros((64, 64))
+
+
+def _safe_filename(text: str) -> str:
+    safe = [
+        char if char.isascii() and (char.isalnum() or char in "._-") else "_"
+        for char in text
+    ]
+    return "".join(safe).strip("._") or "image"
+
+
 def plot_pixel_roc(records, out: Path, max_pixels: int = 3_000_000) -> Optional[float]:
     from sklearn.metrics import auc, roc_curve
 
@@ -294,6 +316,10 @@ def _select_samples(records: list[ImageRecord], n: int) -> list[ImageRecord]:
         normals = sorted(
             (r for r in records if r.gt_label == _NORMAL), key=lambda r: r.score
         )
+        if not normals:
+            return anomalies[:n]
+        if not anomalies:
+            return normals[:n]
         half = max(1, n // 2)
         chosen = anomalies[:half] + normals[: n - len(anomalies[:half])]
         return chosen[:n]
@@ -302,8 +328,6 @@ def _select_samples(records: list[ImageRecord], n: int) -> list[ImageRecord]:
 
 
 def plot_qualitative(records: list[ImageRecord], out: Path, n: int = 12) -> int:
-    from PIL import Image
-
     samples = _select_samples(records, n)
     if not samples:
         return 0
@@ -319,12 +343,7 @@ def plot_qualitative(records: list[ImageRecord], out: Path, n: int = 12) -> int:
 
     for row, rec in enumerate(samples):
         # --- load the original image (fall back to the anomaly map) -------
-        if rec.path and Path(rec.path).exists():
-            image = np.asarray(Image.open(rec.path).convert("RGB"))
-        elif rec.anomaly_map is not None:
-            image = np.squeeze(rec.anomaly_map)
-        else:
-            image = np.zeros((64, 64))
+        image = _load_record_image(rec)
         hw = image.shape[:2]
 
         tag = {None: "?", _NORMAL: "normal", _ANOMALY: "defect"}.get(rec.gt_label, "?")
@@ -367,6 +386,69 @@ def plot_qualitative(records: list[ImageRecord], out: Path, n: int = 12) -> int:
     return len(samples)
 
 
+def export_abnormal_results(records: list[ImageRecord], output_dir: Path) -> int:
+    """Write one compact result image per ground-truth abnormal sample."""
+    abnormal = [record for record in records if record.gt_label == _ANOMALY]
+    if not abnormal:
+        return 0
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    has_gt_mask = any(record.gt_mask is not None for record in abnormal)
+    cols = 4 if has_gt_mask else 3
+    col_titles = ["input", "anomaly map", "pred mask"] + (["gt mask"] if has_gt_mask else [])
+    index = []
+
+    for idx, rec in enumerate(abnormal, start=1):
+        image = _load_record_image(rec)
+        hw = image.shape[:2]
+        pred_tag = {None: "?", _NORMAL: "normal", _ANOMALY: "defect"}.get(rec.pred_label, "?")
+
+        fig, axes = plt.subplots(1, cols, figsize=(cols * 3.0, 3.2))
+        axes = np.atleast_1d(axes)
+
+        axes[0].imshow(image, cmap="gray" if image.ndim == 2 else None)
+        axes[0].set_ylabel(f"pred={pred_tag}\nscore={rec.score:.3f}",
+                           fontsize=9, rotation=0, ha="right", va="center", labelpad=38)
+
+        axes[1].imshow(image, cmap="gray" if image.ndim == 2 else None)
+        if rec.anomaly_map is not None:
+            axes[1].imshow(_resize_map(rec.anomaly_map, hw), cmap="jet", alpha=0.5)
+
+        if rec.pred_mask is not None:
+            axes[2].imshow(np.squeeze(rec.pred_mask) > 0, cmap="gray")
+        else:
+            axes[2].imshow(np.zeros(hw), cmap="gray")
+
+        if has_gt_mask:
+            if rec.gt_mask is not None:
+                axes[3].imshow(np.squeeze(rec.gt_mask) > 0, cmap="gray")
+            else:
+                axes[3].imshow(np.zeros(hw), cmap="gray")
+
+        for col, title in enumerate(col_titles):
+            axes[col].set_title(title, fontsize=11)
+            axes[col].set_xticks([])
+            axes[col].set_yticks([])
+
+        path = Path(rec.path) if rec.path else None
+        base = "_".join(part for part in ((path.parent.name if path else ""), (path.stem if path else "")) if part)
+        file_name = f"{idx:05d}_{_safe_filename(base)}.png"
+        fig.suptitle(path.name if path else file_name, fontsize=10)
+        fig.tight_layout(rect=(0, 0, 1, 0.92))
+        fig.savefig(output_dir / file_name, dpi=130)
+        plt.close(fig)
+
+        index.append({
+            "file": file_name,
+            "image_path": rec.path,
+            "score": rec.score,
+            "pred_label": rec.pred_label,
+        })
+
+    (output_dir / "index.json").write_text(json.dumps(index, indent=2, default=str))
+    return len(abnormal)
+
+
 # --------------------------------------------------------------------------- #
 # Top-level entry point
 # --------------------------------------------------------------------------- #
@@ -377,6 +459,7 @@ def generate_all(
     threshold: Optional[float] = None,
     num_samples: int = 12,
     model_name: str = "",
+    save_all_abnormal: bool = False,
 ) -> dict:
     """Render every chart into ``output_dir`` and return a summary dict."""
     out = Path(output_dir)
@@ -390,6 +473,7 @@ def generate_all(
         "num_images": len(records),
         "num_normal": int((gt == _NORMAL).sum()),
         "num_anomalous": int((gt == _ANOMALY).sum()),
+        "num_abnormal_saved": 0,
         "image_threshold": threshold,
         "charts": {},
     }
@@ -403,6 +487,8 @@ def generate_all(
     summary["confusion_matrix"] = plot_confusion_matrix(gt, pred, out / "confusion_matrix.png")
     summary["pixel_AUROC"] = plot_pixel_roc(records, out / "pixel_roc_curve.png")
     n_drawn = plot_qualitative(records, out / "qualitative_samples.png", num_samples)
+    if save_all_abnormal:
+        summary["num_abnormal_saved"] = export_abnormal_results(records, out / "abnormal_results")
 
     summary["charts"] = {
         "roc_curve": "roc_curve.png" if summary.get("image_AUROC") is not None else None,
@@ -411,6 +497,7 @@ def generate_all(
         "confusion_matrix": "confusion_matrix.png" if summary.get("confusion_matrix") else None,
         "pixel_roc_curve": "pixel_roc_curve.png" if summary.get("pixel_AUROC") is not None else None,
         "qualitative_samples": "qualitative_samples.png" if n_drawn else None,
+        "abnormal_results": "abnormal_results" if summary["num_abnormal_saved"] else None,
     }
 
     (out / "summary.json").write_text(json.dumps(summary, indent=2))

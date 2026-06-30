@@ -72,7 +72,8 @@ my_dataset/
 ```
 
 * 訓練只使用 `normal/`（無監督）。
-* 測試集由 `abnormal/`（＋選用的正常影像）組成，並自動切分出一部分作為驗證。
+* 測試集由 `abnormal/`（＋選用的正常影像）組成；預設 `--val-split-mode from_test --val-split-ratio 0.5`，
+  因此 test 影像會被抽一半作為 validation。
 * 若提供 `--mask-dir`，會額外計算並繪製 **像素級 (pixel-level)** 指標。
 
 ### 2. MVTec AD 基準資料集（`--dataset mvtec`）
@@ -96,6 +97,16 @@ anomaly-detect train \
     --data-root /data/my_dataset \
     --normal-dir normal --abnormal-dir abnormal --mask-dir masks \
     --image-size 256 \
+    --results-dir results/patchcore
+
+# 訓練後保留並輸出全部 abnormal 測試結果
+anomaly-detect train \
+    --model patchcore \
+    --data-root /data/my_dataset \
+    --normal-dir normal --abnormal-dir abnormal --mask-dir masks \
+    --image-size 256 \
+    --val-split-mode same_as_test \
+    --save-all-abnormal \
     --results-dir results/patchcore
 
 # Dinomaly（DINOv2 輸入需為 14 的倍數，故用 224；建議 GPU）
@@ -135,6 +146,15 @@ anomaly-detect visualize \
     --data-root /data/my_dataset --mask-dir masks \
     --output-dir results/patchcore/charts \
     --num-samples 16
+
+# 對既有 checkpoint 重新輸出全部 abnormal 結果
+anomaly-detect visualize \
+    --model patchcore \
+    --ckpt results/patchcore/.../model.ckpt \
+    --data-root /data/my_dataset --mask-dir masks \
+    --val-split-mode same_as_test \
+    --save-all-abnormal \
+    --output-dir results/patchcore/charts
 ```
 
 會在輸出資料夾產生：
@@ -147,6 +167,7 @@ anomaly-detect visualize \
 | `confusion_matrix.png` | 在模型操作門檻下的混淆矩陣 |
 | `pixel_roc_curve.png` | 像素級 ROC（**僅在提供 `--mask-dir` 時**） |
 | `qualitative_samples.png` | 原圖｜異常熱圖｜預測遮罩｜GT 遮罩 |
+| `abnormal_results/` | 每張 abnormal 的獨立結果圖（需加 `--save-all-abnormal`） |
 | `summary.json` | 上述各項指標的機器可讀摘要 |
 
 ---
@@ -165,6 +186,10 @@ anomaly-detect visualize \
 | `--devices` | `auto`、整數或 `0,1` | `auto` |
 | `--results-dir` | 輸出根目錄 | `results` |
 | `--seed` | 隨機種子 | — |
+| `--val-split-mode` | `from_test` 會從 test 抽 validation；要保留全部 abnormal 測試結果請用 `same_as_test` | `from_test` |
+| `--val-split-ratio` | `from_test` / `from_train` 時抽出的比例 | `0.5` |
+| `--save-all-abnormal` | 在 `charts/abnormal_results/` 輸出每張 abnormal 的結果圖 | 關閉 |
+| `--num-samples, -n` | `qualitative_samples.png` 內的範例張數；不是全部結果輸出 | `12` |
 
 完整參數請見 `anomaly-detect <command> --help`。
 

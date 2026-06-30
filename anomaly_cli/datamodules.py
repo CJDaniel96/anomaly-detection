@@ -29,9 +29,14 @@ def _build_folder(data: DataConfig, seed: int | None = None):
         abnormal_dir=data.abnormal_dir,
         normal_test_dir=data.normal_test_dir,
         mask_dir=data.mask_dir,
+        normal_split_ratio=data.normal_split_ratio,
         train_batch_size=data.batch_size,
         eval_batch_size=data.batch_size,
         num_workers=data.num_workers,
+        test_split_mode=data.test_split_mode,
+        test_split_ratio=data.test_split_ratio,
+        val_split_mode=data.val_split_mode,
+        val_split_ratio=data.val_split_ratio,
         seed=seed,
     )
 
