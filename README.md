@@ -1,0 +1,185 @@
+# Anomaly Detection CLI
+
+基於 [anomalib](https://github.com/open-edge-platform/anomalib) 的瑕疵檢測 CLI 工具，
+提供**訓練 (train)**、**驗證 (validate)** 與**驗證圖表 (visualize)** 三個指令。
+
+目前支援的演算法：
+
+| 名稱 (`--model`) | anomalib 類別 | 類型 | 預設 epochs |
+| --- | --- | --- | --- |
+| `patchcore` | `Patchcore` | Memory bank（WideResNet 特徵） | 1 |
+| `anomaly_dino` | `AnomalyDINO` | Few-shot（DINOv2 特徵比對） | 1 |
+| `dinomaly` | `Dinomaly` | 重建式（DINOv2，多類別 SOTA） | 50 |
+
+> `patchcore` / `anomaly_dino` 屬於記憶庫 / 特徵比對模型，只需一個 epoch 即可建立特徵庫；
+> `dinomaly` 需要實際訓練，**強烈建議使用 GPU**。
+
+---
+
+## 安裝
+
+本專案使用 [uv](https://github.com/astral-sh/uv)：
+
+```bash
+uv sync                       # 安裝所有相依套件（含 anomalib / torch）
+```
+
+或使用 pip：
+
+```bash
+pip install -e .
+```
+
+### 跨平台 torch / torchvision
+
+`pyproject.toml` 已透過 uv 的 `[tool.uv.sources]` + `[[tool.uv.index]]` 設定好依作業系統自動安裝對應的 torch：
+
+| 作業系統 | torch / torchvision 來源 | 說明 |
+| --- | --- | --- |
+| macOS (`darwin`) | `download.pytorch.org/whl/cpu` | CPU/MPS 版（macOS 無 CUDA build，此 wheel 內含 MPS） |
+| Linux (`linux`) | `download.pytorch.org/whl/cu128` | **CUDA 12.8** 版 |
+| Windows (`win32`) | `download.pytorch.org/whl/cu128` | **CUDA 12.8** 版 |
+
+因此在三種系統上都只要 `uv sync` 即可，uv 會依平台抓正確的 wheel。
+
+> **更換 CUDA 版本**：若你的 NVIDIA driver 較舊（或想用更新版），把 `pyproject.toml` 內
+> `pytorch-cu128` 的 index URL 與 `[tool.uv.sources]` 中的 `index = "pytorch-cu128"`
+> 一起改成 `pytorch-cu126`（CUDA 12.6）或 `pytorch-cu130`（CUDA 13.0），再執行 `uv lock`。
+
+安裝後可用以下任一方式呼叫：
+
+```bash
+anomaly-detect --help         # 已安裝的 console script
+uv run anomaly-detect --help  # 透過 uv
+python -m anomaly_cli --help  # 模組形式
+uv run main.py --help         # 直接執行入口檔
+```
+
+---
+
+## 資料集格式
+
+### 1. 自訂資料夾（`--dataset folder`，預設）
+
+最常見的瑕疵檢測情境。目錄結構範例：
+
+```
+my_dataset/
+├── normal/        # 正常（良品）影像，用於訓練         --normal-dir
+├── abnormal/      # 瑕疵影像，用於測試                 --abnormal-dir
+├── masks/         # （選用）瑕疵的 ground-truth 遮罩    --mask-dir
+└── normal_test/   # （選用）保留給測試的正常影像        --normal-test-dir
+```
+
+* 訓練只使用 `normal/`（無監督）。
+* 測試集由 `abnormal/`（＋選用的正常影像）組成，並自動切分出一部分作為驗證。
+* 若提供 `--mask-dir`，會額外計算並繪製 **像素級 (pixel-level)** 指標。
+
+### 2. MVTec AD 基準資料集（`--dataset mvtec`）
+
+用來快速驗證整條流程（anomalib 可自動下載）：
+
+```bash
+anomaly-detect train --dataset mvtec --category bottle --model patchcore
+```
+
+---
+
+## 使用範例
+
+### 訓練 train
+
+```bash
+# PatchCore + 自訂資料夾
+anomaly-detect train \
+    --model patchcore \
+    --data-root /data/my_dataset \
+    --normal-dir normal --abnormal-dir abnormal --mask-dir masks \
+    --image-size 256 \
+    --results-dir results/patchcore
+
+# Dinomaly（DINOv2 輸入需為 14 的倍數，故用 224；建議 GPU）
+anomaly-detect train \
+    --model dinomaly \
+    --data-root /data/my_dataset \
+    --image-size 224 --max-epochs 50 \
+    --accelerator gpu --devices 1 \
+    --results-dir results/dinomaly
+```
+
+訓練完成後會：
+* 印出測試集指標表，
+* 將 checkpoint 路徑與指標寫入 `results/.../train_metrics.json`，
+* 預設自動產生驗證圖表（可用 `--no-visualize` 關閉）。
+
+### 驗證 validate
+
+針對既有 checkpoint 重新計算指標：
+
+```bash
+anomaly-detect validate \
+    --model patchcore \
+    --ckpt results/patchcore/.../model.ckpt \
+    --data-root /data/my_dataset \
+    --mask-dir masks
+```
+
+指標會輸出至終端機並存成 `validation_metrics.json`。
+
+### 驗證圖表 visualize
+
+```bash
+anomaly-detect visualize \
+    --model patchcore \
+    --ckpt results/patchcore/.../model.ckpt \
+    --data-root /data/my_dataset --mask-dir masks \
+    --output-dir results/patchcore/charts \
+    --num-samples 16
+```
+
+會在輸出資料夾產生：
+
+| 檔案 | 內容 |
+| --- | --- |
+| `roc_curve.png` | 影像級 ROC 曲線 + AUROC |
+| `pr_curve.png` | 影像級 Precision-Recall 曲線 + AP |
+| `score_histogram.png` | 異常分數分布（正常 vs 瑕疵）＋ 門檻線 |
+| `confusion_matrix.png` | 在模型操作門檻下的混淆矩陣 |
+| `pixel_roc_curve.png` | 像素級 ROC（**僅在提供 `--mask-dir` 時**） |
+| `qualitative_samples.png` | 原圖｜異常熱圖｜預測遮罩｜GT 遮罩 |
+| `summary.json` | 上述各項指標的機器可讀摘要 |
+
+---
+
+## 常用參數
+
+| 參數 | 說明 | 預設 |
+| --- | --- | --- |
+| `--model, -m` | `patchcore` / `anomaly_dino` / `dinomaly` | `patchcore` |
+| `--dataset` | `folder` 或 `mvtec` | `folder` |
+| `--data-root` | 自訂資料集根目錄 | — |
+| `--image-size` | `256` 或 `256x256`；省略則用各模型預設 | per-model |
+| `--batch-size, -b` | 批次大小 | 32 |
+| `--max-epochs` | 覆寫 epochs | per-model |
+| `--accelerator` | `auto` / `cpu` / `gpu` / `mps` | `auto` |
+| `--devices` | `auto`、整數或 `0,1` | `auto` |
+| `--results-dir` | 輸出根目錄 | `results` |
+| `--seed` | 隨機種子 | — |
+
+完整參數請見 `anomaly-detect <command> --help`。
+
+---
+
+## 專案結構
+
+```
+anomaly_cli/
+├── cli.py          # Typer CLI：train / validate / visualize
+├── config.py       # RunConfig / DataConfig 設定物件
+├── models.py       # 模型工廠（patchcore / anomaly_dino / dinomaly）
+├── datamodules.py  # Folder / MVTecAD datamodule
+├── runner.py       # Engine 生命週期與 train/validate/predict 編排
+└── charts.py       # 所有驗證圖表（ROC / PR / 直方圖 / 混淆矩陣 / 範例圖）
+```
+
+設計上 anomalib / torch / matplotlib 皆為**延遲匯入**，因此 `--help` 不需安裝完整環境即可顯示。
