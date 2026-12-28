@@ -59,8 +59,39 @@ uv run main.py --help         # 直接執行入口檔
 
 ## AOI 資料切分（split）
 
-從單一料號的 OK 目錄遞迴讀取 PNG、JPG、JPEG、BMP、TIF、TIFF，保留原本的子目錄和檔名。
+預設從單一料號的 OK 目錄遞迴讀取 PNG、JPG、JPEG、BMP、TIF、TIFF，保留原本的子目錄和檔名。
 依副檔名選檔，請先確認良品標籤及圖片品質。每個檔案視為一張，內容相同的不同檔案不會自動去重。
+
+### 單一元件和多個元件
+
+單一元件直接指定良品資料夾，例如 `--source raw_data/R0603/OK`。
+多個元件請加上 `--multi-component`，將來源第一層的每個非隱藏子資料夾視為獨立料號。
+每個料號可直接放良品，也可分成 OK 和選用的 NG。
+
+```text
+raw_data/
+├── R0603/
+│   ├── 001.png
+│   └── 002.png
+└── C0402/
+    ├── OK/
+    └── NG/
+```
+
+```bash
+uv run anomaly-detect split --multi-component --strategy random \
+  --source raw_data --output datasets/run01 \
+  --train-count 60% --cal-count 20% --val-count 10% --test-count 10% \
+  --seed 42 --dry-run
+```
+
+移除 `--dry-run` 後，程式在 `datasets/run01/R0603/` 和 `datasets/run01/C0402/` 各自建立資料集和清單。
+`datasets/run01/split_summary.json` 彙整所有料號。百分比以每個料號的 OK 張數計算，固定張數也逐料號套用。
+任一料號無法分配時，整批停止，不寫入部分結果。輸出請指定尚未建立的新目錄。
+
+- `random` 在各料號內隨機抽圖。只有元件子目錄且裡面直接放圖片時，選這個模式。
+- `group` 在各料號內保持 LOT 或 PCB 完整，例如 `raw_data/R0603/OK/LOT01/*.png`。不同料號分別規劃，同一 PCB 跨料號時不保證落在同一集合。
+- 有 NG 圖片時請放在每個料號的 `NG/` 並將良品放入 `OK/`，或用 `--ng-source` 指定另含同名料號資料夾的根目錄。沒有 OK/NG 分類的料號會將子目錄內的所有圖片視為良品。
 
 ### 以百分比或張數切分
 
@@ -77,7 +108,7 @@ uv run anomaly-detect split --strategy random \
 百分比一律以來源全部 OK 張數為分母，NG 不計入。混用時固定張數也占用總額，總需求不可超過來源張數。
 先將需求總數四捨五入，再將各集合無條件捨去後的差額依小數餘額由大到小補齊。
 餘額相同時依 train、cal、val、test 順序分配。合計 100% 時會用完全部 OK。
-Group 必須能用完整群組湊出換算後的各集合張數。
+Group 預設必須能用完整群組湊出換算後的各集合張數。
 
 ### Random 隨機抽圖
 
@@ -106,6 +137,11 @@ uv run anomaly-detect split --strategy group \
 若檔名為 `20261218_LOT001_PCB001_R101.png`，可以加上 `--group-regex '(LOT[0-9]+_PCB[0-9]+)'`。
 正規表示式須有一個捕獲群組，且能從每張圖片的檔名擷取非空 ID。
 Group 允許整組未選取，但不會拆組來湊數。若無解，請調整各集合張數或分組單位。
+若接受調整各集合張數，可在 Group 指令加上 `--allow-approximate --dry-run`，先比較 `target_ok`（目標）和 `counts`（實際）。
+此模式保留完整群組，將各集合與目標張數的絕對差加總後最小化。目標為 0 的集合維持空白，正數集合至少分到一組。
+若目標總數等於來源張數，會分完所有圖片。部分抽樣時，實際總數可能高於或低於要求。
+例如 250 張分為 5 組各 50 張，70% / 10% / 10% / 10% 的目標為 175 / 25 / 25 / 25，
+近似分配為 100 / 50 / 50 / 50。若差距過大，請確認是否能以更細的獨立單位分組。
 求解超過 30 秒會停止並回報。
 
 | 參數 | 輸出 | 用途 |

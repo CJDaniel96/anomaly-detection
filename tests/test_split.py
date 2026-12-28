@@ -34,6 +34,44 @@ class SplitTest(unittest.TestCase):
         with (self.out / "manifest.csv").open(encoding="utf-8-sig") as handle:
             return list(csv.DictReader(handle))
 
+    def test_multi_component(self):
+        self.source = self.root / "parts"
+        for name, n in (("R0603", 250), ("C0402/OK", 100)):
+            folder = self.source / name
+            folder.mkdir(parents=True)
+            for i in range(n):
+                (folder / f"{i}.png").touch()
+        bad = self.source / "C0402/NG"
+        bad.mkdir()
+        (bad / "bad.png").touch()
+        args = ("--multi-component", "--train-count", "60%", "--cal-count", "20%",
+                "--val-count", "10%", "--test-count", "10%")
+        preview = json.loads(self.invoke(*args, "--dry-run"))
+        self.assertFalse(self.out.exists())
+        self.invoke(*args)
+        self.assertEqual(preview, json.loads((self.out / "split_summary.json").read_text()))
+        for name, n in (("R0603", 150), ("C0402", 60)):
+            folder = self.out / name
+            self.assertEqual(len(list((folder / "train_ok").glob("*.png"))), n)
+            with (folder / "manifest.csv").open(encoding="utf-8-sig") as f:
+                for row in csv.DictReader(f):
+                    self.assertTrue(Path(row["source"]).is_relative_to(self.source / name))
+                    self.assertTrue((folder / row["destination"]).exists())
+        self.assertTrue((self.out / "C0402/test_ng/bad.png").is_file())
+
+    def test_multi_component_group(self):
+        self.invoke("--multi-component", "--strategy", "group", "--group-regex", r"(\d+)",
+                    "--train-count", "1", "--test-count", "1")
+        for part in self.source.iterdir():
+            for split in ("train_ok", "test_ok"):
+                self.assertEqual(len(list((self.out / part.name / split).glob("*.PNG"))), 1)
+
+    def test_multi_component_preflight(self):
+        result = self.invoke("--multi-component", "--train-count", "3", error=True)
+        self.assertIn("LOT0", result)
+        (self.source / "LOT0/NG").mkdir()
+        self.invoke("--multi-component", "--train-count", "1", error=True)
+
     def test_random(self):
         args = ("--train-count", "3", "--cal-count", "2", "--val-count", "1",
                 "--test-count", "4", "--seed", "1")
@@ -88,6 +126,34 @@ class SplitTest(unittest.TestCase):
     def test_group_percent(self):
         self.invoke("--strategy", "group", "--train-count", "75%", "--test-count", "25%")
         self.assertEqual({r["group"] for r in self.rows() if r["split"] == "test_ok"}, {"LOT2"})
+
+    def test_250_whole_groups(self):
+        self.source = self.root / "lots"
+        for i in range(5):
+            folder = self.source / str(i)
+            folder.mkdir(parents=True)
+            for j in range(50):
+                (folder / f"{j}.png").touch()
+        args = ("--strategy", "group", "--train-count", "70%", "--cal-count", "10%",
+                "--val-count", "10%", "--test-count", "10%")
+        self.invoke(*args, error=True)
+        preview = json.loads(self.invoke(*args, "--allow-approximate", "--dry-run"))
+        self.assertFalse(self.out.exists())
+        self.assertEqual(preview["target_ok"]["train_ok"], 175)
+        self.assertEqual(preview["counts"], dict(train_ok=100, cal_ok=50, val_ok=50, test_ok=50, test_ng=0))
+        self.assertEqual(preview["unused_ok"], 0)
+        self.invoke(*args, "--allow-approximate")
+        rows = self.rows()
+        self.assertEqual(len(rows), 250)
+        self.assertEqual(len({(r["group"], r["split"]) for r in rows}), 5)
+
+    def test_approximate_partial(self):
+        summary = json.loads(self.invoke("--strategy", "group", "--train-count", "1",
+                                         "--allow-approximate", "--dry-run"))
+        self.assertEqual(summary["counts"]["train_ok"], 2)
+        self.assertEqual(summary["unused_ok"], 10)
+        self.invoke("--strategy", "group", "--train-count", "6", "--test-count", "6",
+                    "--group-regex", r"(PNG)", "--allow-approximate", error=True)
 
     def test_invalid_percent(self):
         for value in ("-1%", "0.5", "abc%", "100.01%", "0.01%"):
