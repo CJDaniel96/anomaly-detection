@@ -198,6 +198,40 @@ uv run examples/aoi_dino.py datasets/run01 --multi-component --regroup-augmented
 實際分配請看 config.json 的 train_ok 和 scores.csv 的 split 欄，原始路徑保留不變。metrics.json 的 regroup 記錄來源群組和去重統計。
 若有固定測試集或需要 LOT 隔離，請勿使用此選項。正式評估請先切分原圖，只增強 train_ok，並用獨立未增強影像驗證。
 
+### 使用已訓練的 AnomalyDINO 推論
+
+`--model-dir` 會讀取各模型的 bank.pt 和 config.json，沿用尺寸、編碼器及門檻。請指定新的輸出目錄。
+
+```bash
+# 依訓練時 scores.csv 的分配重跑 val_ok、test_ok 和 test_ng，適用重新分組後的資料
+uv run examples/aoi_dino.py datasets/run01 --multi-component --model-dir results/batch01 --replay --out results/replay01
+
+# 全新資料，第一層目錄與模型料號同名
+uv run examples/aoi_dino.py datasets/new --multi-component --model-dir results/batch01 --out results/predict01
+
+# 單一料號
+uv run examples/aoi_dino.py datasets/new/R0603 --model-dir results/batch01/R0603 --out results/predict02
+```
+
+新資料可直接放圖片，或在料號下使用 OK/、NG/ 子資料夾。只使用未參與建庫、校準的獨立來源評估。
+scores.csv 按原始分數由高到低排序，超過門檻標記 NG。metrics.json 的 flagged_rate 中，
+test_ok 對應誤報率，test_ng 對應檢出率，unlabeled 只能表示被標記的比例。批次根目錄另有 batch_summary.json。
+
+### 每個料號的推論圖片及統計
+
+使用 `--model-dir` 推論時自動產生以下輸出，包含 `--replay`。批次模式在每個料號目錄各自儲存，單一模式直接寫入 `--out`。
+
+| 檔案或目錄 | 用途 |
+| --- | --- |
+| `classified/OK/`、`classified/NG/` | 依模型判定複製原檔，保留來源相對路徑以避免同名檔互相覆蓋。第一層 OK/NG 是預測，內層可能是原始標籤。 |
+| `heatmaps/000001.png` | 移除模型輸入的補邊，還原原圖尺寸。藍色到紅色代表異常程度由低到高。 |
+| `overlays/000001.png` | 將同編號熱圖疊回原圖，異常程度越高，熱圖越明顯。 |
+| `score_histogram.png` | 各料號的影像分數分布及門檻虛線。有標籤時依實際良品與瑕疵分色，未標註時合併統計。 |
+
+`scores.csv` 按異常分數降序排列。從 `classified_path`、`heatmap_path`、`overlay_path` 查找各圖，路徑相對於 CSV 所在目錄。
+同料號熱圖共用色階，上限為影像門檻的 1.5 倍（門檻非正時用 1），記錄於 `metrics.json` 的 `heatmap_max`。
+色階僅供定位參考，OK/NG 仍由整張影像的 raw_score 和門檻決定。請預留原檔副本與兩份 PNG 的空間。
+
 ### 主 CLI 的 Folder 模式
 
 使用主 CLI 的 Folder 模式時，請另外指定 `--normal-dir train_ok --normal-test-dir test_ok`，

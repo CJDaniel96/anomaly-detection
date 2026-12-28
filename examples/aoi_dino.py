@@ -6,10 +6,12 @@ import json
 import math
 import random
 import re
+import shutil
 import sys
-from tempfile import TemporaryDirectory
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+import numpy as np
 import torch
 from PIL import Image, ImageOps
 from torchvision.transforms import functional as F
@@ -166,16 +168,130 @@ def train_component(root, out, size, quantile, device, regroup_seed=None):
     return metrics
 
 
+def inference_inputs(root, model_dir, replay):
+    """Use saved assignments after regrouping, or new labeled/unlabeled crops."""
+    if replay:
+        with (model_dir / "scores.csv").open(encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                if row["split"] in ("val_ok", "test_ok", "test_ng"):
+                    path = root / row["path"].replace("\\", "/")
+                    if not path.is_relative_to(root) or ".." in path.parts:
+                        raise ValueError(f"Invalid saved path: {path}")
+                    yield row["split"], path
+        return
+    if (root / "train_ok").is_dir() or (root / "cal_ok").is_dir():
+        raise ValueError("Use --replay for the training dataset, or provide a separate image folder.")
+    labels = {"ok": "test_ok", "ng": "test_ng", "test_ok": "test_ok", "test_ng": "test_ng",
+              "val_ok": "val_ok"}
+    labeled = any(p.is_dir() and p.name.lower() in labels for p in root.iterdir())
+    for path in files(root):
+        label = labels.get(path.relative_to(root).parts[0].lower())
+        if labeled and not label:
+            raise ValueError(f"Image outside labeled folders: {path}")
+        yield label or "unlabeled", path
+
+
+def render_maps(original, anomaly_map, size, scale):
+    """Undo the same Pillow padding as prepare before applying the color map."""
+    from matplotlib import colormaps
+
+    values = anomaly_map.detach().float().cpu().squeeze().numpy()
+    if values.ndim != 2 or not np.isfinite(values).all():
+        raise ValueError("Expected a finite 2D anomaly map.")
+    mask = ImageOps.pad(Image.new("L", original.size, 255), (size, size), color=0)
+    plane = Image.fromarray(values).resize((size, size), Image.Resampling.BILINEAR)
+    plane = plane.crop(mask.getbbox()).resize(original.size, Image.Resampling.BILINEAR)
+    intensity = np.clip(np.asarray(plane) / scale, 0, 1)
+    colors = colormaps["turbo"](intensity, bytes=True)[..., :3]
+    heat = Image.fromarray(colors)
+    alpha = Image.fromarray((intensity * 180).astype(np.uint8))
+    return heat, Image.composite(heat, original, alpha)
+
+
+def save_visuals(stage, path, relative, prediction, anomaly_map, size, scale, index):
+    classified = Path("classified") / prediction / relative
+    destination = stage / classified
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(path, destination)
+    with Image.open(path) as im:
+        heat, overlay = render_maps(im.convert("RGB"), anomaly_map, size, scale)
+    # Short IDs avoid duplicating long AOI filenames in the derived PNG paths.
+    name = f"{index:06d}.png"
+    heat_path = Path("heatmaps") / name
+    overlay_path = Path("overlays") / name
+    heat.save(stage / heat_path)
+    overlay.save(stage / overlay_path)
+    return classified, heat_path, overlay_path
+
+
+@torch.inference_mode()
+def predict_component(root, out, model_dir, device, replay):
+    config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    threshold = float(config["threshold"])
+    if not math.isfinite(threshold):
+        raise ValueError("Invalid saved threshold")
+    samples = list(inference_inputs(root, model_dir, replay))
+    if not samples:
+        raise ValueError(f"No evaluation images in {root}")
+    model = AnomalyDINOModel(encoder_name=config["encoder"])
+    model.memory_bank = torch.load(model_dir / "bank.pt", map_location="cpu", weights_only=True)
+    model.to(device).eval()
+    from anomaly_cli.charts import plot_score_histogram
+
+    rows = []
+    scale = 1.5 * threshold if threshold > 0 else 1.0
+    component = config.get("component", model_dir.name)
+    metrics = dict(component=component, threshold=threshold, heatmap_max=scale,
+                   model_dir=str(model_dir), replay=replay, counts={}, flagged={}, flagged_rate={})
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent) as tmp:
+        stage = Path(tmp) / "predictions"
+        for folder in ("classified/OK", "classified/NG", "heatmaps", "overlays"):
+            (stage / folder).mkdir(parents=True)
+        for index, (group, path) in enumerate(samples, 1):
+            result = model(prepare(path, config["size"]).to(device))
+            score = result.pred_score.item()
+            if not math.isfinite(score):
+                raise ValueError(f"Non-finite score for {path}")
+            flag = int(score > threshold)
+            prediction = "NG" if flag else "OK"
+            relative = path.relative_to(root)
+            outputs = save_visuals(stage, path, relative, prediction, result.anomaly_map,
+                                   config["size"], scale, index)
+            rows.append((group, str(relative), score, flag, prediction, *outputs))
+        for group in sorted({row[0] for row in rows}):
+            flags = [row[3] for row in rows if row[0] == group]
+            metrics["counts"][group] = len(flags)
+            metrics["flagged"][group] = sum(flags)
+            metrics["flagged_rate"][group] = sum(flags) / len(flags)
+            print(f"{group} flagged: {sum(flags)}/{len(flags)} ({sum(flags)/len(flags):.2%})")
+        labels = {"test_ng": 1, "val_ok": 0, "test_ok": 0, "unlabeled": -1}
+        plot_score_histogram(np.array([row[2] for row in rows]),
+                             np.array([labels[row[0]] for row in rows]), threshold,
+                             stage / "score_histogram.png", component=component)
+        save_json(stage / "metrics.json", metrics)
+        with (stage / "scores.csv").open("w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["split", "path", "raw_score", "flagged", "prediction",
+                             "classified_path", "heatmap_path", "overlay_path"])
+            writer.writerows(sorted(rows, key=lambda r: -r[2]))
+        stage.rename(out)
+    print(out)
+    return metrics
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path, help="Component directory or parent of component directories")
     parser.add_argument("--multi-component", action="store_true",
-                        help="Train each direct component subdirectory independently")
+                        help="Process each direct component subdirectory independently")
     parser.add_argument("--regroup-augmented", action="store_true",
                         help="Reassign OK images by original crop, stripping aug_NUMBER_ prefixes")
     parser.add_argument("--seed", type=int, default=42, help="Seed for --regroup-augmented")
     parser.add_argument("--size", type=int, default=252)
     parser.add_argument("--quantile", type=float, default=0.99)
+    parser.add_argument("--model-dir", type=Path, help="Predict using saved bank(s), size and threshold")
+    parser.add_argument("--replay", action="store_true", help="Evaluate original validation/test assignments from scores.csv")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
     if args.size < 28 or args.size % 14 or not 0 < args.quantile < 1:
@@ -183,6 +299,13 @@ def main(argv=None):
     root = args.root.resolve()
     if not root.is_dir():
         parser.error(f"Dataset directory not found: {root}")
+    if args.replay and not args.model_dir:
+        parser.error("--replay requires --model-dir")
+    if args.model_dir:
+        if not args.model_dir.is_dir() or args.regroup_augmented:
+            parser.error("Provide an existing model directory without --regroup-augmented.")
+        if not args.out:
+            parser.error("Set --out to a new directory for predictions.")
     out = args.out or Path("results") / root.name / f"dino_{args.size}"
     if out.exists() or out.is_symlink():
         parser.error(f"{out} already exists. Choose a new --out directory.")
@@ -190,9 +313,15 @@ def main(argv=None):
         parser.error("Choose --out outside the dataset directory.")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     regroup_seed = args.seed if args.regroup_augmented else None
+    def run(part, destination):
+        if args.model_dir:
+            model_dir = args.model_dir / part.name if args.multi_component else args.model_dir
+            return predict_component(part, destination, model_dir, device, args.replay)
+        return train_component(part, destination, args.size, args.quantile, device, regroup_seed)
+
     if not args.multi_component:
         try:
-            train_component(root, out, args.size, args.quantile, device, regroup_seed)
+            run(root, out)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         return
@@ -203,10 +332,14 @@ def main(argv=None):
     out.mkdir(parents=True)
     summary = {"source": str(root), "size": args.size, "quantile": args.quantile,
                "device": device, "components": {}, "errors": {}}
+    if args.model_dir:
+        summary.pop("size")
+        summary.pop("quantile")
+        summary.update(model_dir=str(args.model_dir), replay=args.replay)
     for index, part in enumerate(parts, 1):
         print(f"[{index}/{len(parts)}] {part.name}", flush=True)
         try:
-            result = train_component(part, out / part.name, args.size, args.quantile, device, regroup_seed)
+            result = run(part, out / part.name)
         except (OSError, RuntimeError, ValueError) as exc:
             summary["errors"][part.name] = str(exc)
             print(f"{part.name} failed: {exc}", file=sys.stderr)

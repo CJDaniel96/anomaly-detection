@@ -15,7 +15,7 @@ from examples import aoi_dino
 class FakeModel(torch.nn.Module):
     encoder_name = "test"
 
-    def __init__(self):
+    def __init__(self, encoder_name="test"):
         super().__init__()
         self.feature_encoder = torch.nn.Identity()
         self.samples = []
@@ -24,7 +24,7 @@ class FakeModel(torch.nn.Module):
         if self.training:
             self.samples.append(x.mean())
         else:
-            return SimpleNamespace(pred_score=x.mean())
+            return SimpleNamespace(pred_score=x.mean(), anomaly_map=x[:, :1].abs())
 
     def fit(self):
         self.memory_bank = torch.stack(self.samples)
@@ -63,6 +63,51 @@ class TrainingTest(unittest.TestCase):
             self.assertIn("val_ok", scores)
         for name in ["config.json", "metrics.json", "scores.csv"]:
             self.assertEqual((single / name).read_bytes(), (self.out / "B" / name).read_bytes())
+
+    def test_predict(self, _cuda):
+        aoi_dino.main(self.args)
+        replay = self.out.parent / "replay"
+        aoi_dino.main([str(self.data), "--multi-component", "--model-dir", str(self.out),
+                       "--replay", "--out", str(replay)])
+        for name in ("A", "B"):
+            metrics = json.loads((replay / name / "metrics.json").read_text())
+            self.assertEqual(metrics["counts"], {"test_ok": 1, "val_ok": 1})
+            self.assertEqual(len(list((replay / name / "classified").rglob("1.png"))), 2)
+            with Image.open(replay / name / "score_histogram.png") as chart:
+                chart.verify()
+            with (self.out / name / "scores.csv").open(encoding="utf-8-sig") as f:
+                expected = [row["raw_score"] for row in csv.DictReader(f) if row["split"] != "cal_ok"]
+            with (replay / name / "scores.csv").open(encoding="utf-8-sig") as f:
+                self.assertEqual([row["raw_score"] for row in csv.DictReader(f)], expected)
+        new = self.out.parent / "new"
+        for label, value in [("OK", 0), ("NG", 255)]:
+            (new / label).mkdir(parents=True)
+            Image.new("RGB", (300, 200), (value,) * 3).save(new / label / "1.png")
+        pred = self.out.parent / "pred"
+        aoi_dino.main([str(new), "--model-dir", str(self.out / "B"), "--out", str(pred)])
+        stats = json.loads((pred / "metrics.json").read_text())
+        self.assertEqual(stats["flagged"], {"test_ng": 1, "test_ok": 0})
+
+        with (pred / "scores.csv").open(encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                original = new / row["path"]
+                copied = pred / row["classified_path"]
+                self.assertEqual(copied.relative_to(pred).parts[1], row["prediction"])
+                self.assertEqual(original.read_bytes(), copied.read_bytes())
+                for field in ("heatmap_path", "overlay_path"):
+                    with Image.open(pred / row[field]) as rendered:
+                        self.assertEqual(rendered.size, (300, 200))
+
+    def test_pad_alignment(self, _cuda):
+        for size in [(300, 150), (150, 300)]:
+            original = Image.new("RGB", size, "black")
+            values = torch.ones(1, 1, 28, 28)
+            if size[0] > size[1]:
+                values[:, :, 7:21, :] = 0
+            else:
+                values[:, :, :, 7:21] = 0
+            _, overlay = aoi_dino.render_maps(original, values, 28, 1.0)
+            self.assertIsNone(overlay.getbbox())
 
     def test_failed_component(self, _cuda):
         (self.data / "A/cal_ok/1.png").unlink()

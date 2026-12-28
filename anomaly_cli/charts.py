@@ -177,27 +177,36 @@ def plot_pr(scores, gt, out: Path) -> Optional[float]:
     return ap
 
 
-def plot_score_histogram(scores, gt, threshold: Optional[float], out: Path) -> None:
-    fig, ax = plt.subplots(figsize=(6, 4))
+def plot_score_histogram(scores, gt, threshold: Optional[float], out: Path, *, component: str = '') -> None:
+    fig, ax = plt.subplots(figsize=(8, 4.6))
+    lo, hi = float(scores.min()), float(scores.max())
+    if lo == hi:
+        margin = max(0.001, abs(lo) * 0.05)
+        lo, hi = lo - margin, hi + margin
+    bins = np.linspace(lo, hi, min(40, max(5, int(np.sqrt(scores.size)))) + 1)
     has_labels = np.unique(gt[gt >= 0]).size >= 1
 
     if has_labels:
         normal = scores[gt == _NORMAL]
         anomaly = scores[gt == _ANOMALY]
-        bins = np.linspace(scores.min(), scores.max(), 40)
         if normal.size:
             ax.hist(normal, bins=bins, alpha=0.6, color="#2ca02c", label="normal")
         if anomaly.size:
             ax.hist(anomaly, bins=bins, alpha=0.6, color="#d62728", label="defect")
     else:
-        ax.hist(scores, bins=40, alpha=0.7, color="#1f77b4", label="all images")
+        ax.hist(scores, bins=bins, alpha=0.7, color="#1f77b4", label="all images")
 
     if threshold is not None:
         ax.axvline(threshold, color="black", ls="--", lw=1.5,
-                   label=f"threshold = {threshold:.3f}")
+                   label=f"threshold = {threshold:.5g}")
 
-    ax.set(xlabel="anomaly score", ylabel="count", title="Anomaly score distribution")
-    ax.legend()
+    title = f"{component}  |  " if component else ""
+    ax.set(xlabel="Anomaly score", ylabel="Image count",
+           title=f"{title}Anomaly score distribution  (n={scores.size})")
+    ax.yaxis.get_major_locator().set_params(integer=True)
+    ax.set_axisbelow(True)
+    ax.grid(axis="y", alpha=0.2)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.17), ncol=3, frameon=False)
     fig.tight_layout()
     fig.savefig(out, dpi=130)
     plt.close(fig)
