@@ -1,6 +1,8 @@
 """``anomaly-detect`` command line interface.
 
-Three sub-commands mirror the workflow asked for:
+Workflow commands:
+
+    anomaly-detect split      # prepare AOI datasets
 
     anomaly-detect train      # train a detector and write a checkpoint
     anomaly-detect validate   # evaluate a checkpoint -> metrics
@@ -21,14 +23,16 @@ from rich.table import Table
 
 from .config import DataConfig, RunConfig
 from .models import MODEL_NAMES
+from .split import split
 
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
     rich_markup_mode="rich",
-    help="Train, validate and visualise anomalib defect detectors "
+    help="Split data, train, validate and visualise anomalib defect detectors "
     "([bold]patchcore[/], [bold]anomaly_dino[/], [bold]dinomaly[/]).",
 )
+app.command()(split)
 console = Console()
 
 

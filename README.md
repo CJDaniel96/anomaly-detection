@@ -1,7 +1,7 @@
 # Anomaly Detection CLI
 
 基於 [anomalib](https://github.com/open-edge-platform/anomalib) 的瑕疵檢測 CLI 工具，
-提供**訓練 (train)**、**驗證 (validate)** 與**驗證圖表 (visualize)** 三個指令。
+提供**資料切分 (split)**、**訓練 (train)**、**驗證 (validate)** 與**驗證圖表 (visualize)** 四個指令。
 
 目前支援的演算法：
 
@@ -56,6 +56,56 @@ uv run main.py --help         # 直接執行入口檔
 ```
 
 ---
+
+## AOI 資料切分（split）
+
+從單一料號的 OK 目錄遞迴讀取 PNG、JPG、JPEG、BMP、TIF、TIFF，保留原本的子目錄和檔名。
+依副檔名選檔，請先確認良品標籤及圖片品質。每個檔案視為一張，內容相同的不同檔案不會自動去重。
+
+### Random 隨機抽圖
+
+```bash
+uv run anomaly-detect split --strategy random \
+  --source raw_data/R0603/OK --output datasets/R0603_random \
+  --train-count 500 --cal-count 5000 --val-count 4500 --test-count 10000 \
+  --seed 42 --dry-run
+```
+
+`--dry-run` 只檢查分配並列出統計，移除此選項才會寫入新目錄。
+使用相同的來源清單、參數與執行環境可重現分配。預設 seed 為 42。
+同一 PCB 有多張圖片時，建議用 Group 避免跨集合。
+
+### Group 依 LOT 或 PCB 整組切分
+
+預設以來源下的第一層資料夾作為群組，例如 `OK/LOT01/a.png` 和 `OK/LOT01/b.png` 會一起分配。
+若有 10 個各含 100 張的 LOT，可以這樣切分。
+
+```bash
+uv run anomaly-detect split --strategy group \
+  --source raw_data/R0603/OK --output datasets/R0603_group \
+  --train-count 400 --cal-count 200 --val-count 100 --test-count 300
+```
+
+若檔名為 `20261218_LOT001_PCB001_R101.png`，可以加上 `--group-regex '(LOT[0-9]+_PCB[0-9]+)'`。
+正規表示式須有一個捕獲群組，且能從每張圖片的檔名擷取非空 ID。
+Group 允許整組未選取，但不會拆組來湊數。若無解，請調整各集合張數或分組單位。
+求解超過 30 秒會停止並回報。
+
+| 參數 | 輸出 | 用途 |
+| --- | --- | --- |
+| `--train-count`（必填） | `train_ok/` | 建立良品特徵庫 |
+| `--cal-count` | `cal_ok/` | 校準判定門檻 |
+| `--val-count` | `val_ok/` | 比較模型設定 |
+| `--test-count` | `test_ok/` | 最終評估誤報率 |
+| `--ng-source`（選填） | `test_ng/` | 加入指定目錄的所有 NG，不參與 OK 分組或計數 |
+
+未指定的選填張數預設為 0。剩餘圖片保留在原處。輸出目錄必須尚未存在且位於來源目錄之外。
+預設 `--mode copy` 複製圖片，`--mode symlink` 建立絕對路徑符號連結，來源需保持可用。
+`manifest.csv` 記錄入選圖片的集合、群組、來源及目的路徑，`split_summary.json` 記錄參數和張數。
+
+`examples/aoi_dino.py` 需要非空的 train_ok、cal_ok 和 test_ok，暫不讀取 val_ok。
+使用主 CLI 的 Folder 模式時，請另外指定 `--normal-dir train_ok --normal-test-dir test_ok`，
+有 NG 時指定 `--abnormal-dir test_ng`。主 CLI 有自己的驗證集切分設定，不會自動載入 cal_ok 或 val_ok。
 
 ## 資料集格式
 
