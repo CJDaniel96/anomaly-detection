@@ -156,7 +156,36 @@ Group 允許整組未選取，但不會拆組來湊數。若無解，請調整�
 預設 `--mode copy` 複製圖片，`--mode symlink` 建立絕對路徑符號連結，來源需保持可用。
 `manifest.csv` 記錄入選圖片的集合、群組、來源及目的路徑，`split_summary.json` 記錄參數和張數。
 
-`examples/aoi_dino.py` 需要非空的 train_ok、cal_ok 和 test_ok，暫不讀取 val_ok。
+### AnomalyDINO 單一元件與批次訓練
+
+直接使用上述切分結果。單一元件指定料號目錄，批次模式指定上一層目錄。
+
+```bash
+uv run examples/aoi_dino.py datasets/run01/R0603 --out results/single/R0603
+
+uv run examples/aoi_dino.py datasets/run01 --multi-component \
+  --size 252 --quantile 0.99 --out results/batch01
+```
+
+批次模式依序訓練第一層所有非隱藏子目錄，各料號獨立建庫與校準。輸出目錄須尚未存在並位於資料集外。
+每個元件需要非空的 `train_ok`、`cal_ok` 和 `test_ok`。選用的 `val_ok` 和 `test_ng` 只計分，不參與建庫或門檻校準。
+相同檔案內容若跨集合會報錯。預設尺寸 252，須為 14 的倍數且至少 28。
+`--quantile 0.99` 代表使用各自校準集的第 99 百分位，分數大於門檻時標記為異常。
+
+批次輸出位於 `results/batch01/<料號>/`，單一元件直接寫入指定目錄。
+
+| 檔案 | 內容 |
+| --- | --- |
+| `bank.pt` | 該元件的特徵庫，使用時需搭配相同預訓練編碼器及前處理，無法直接作為 Lightning 的 .ckpt |
+| `config.json` | 編碼器名稱、尺寸、分位數、門檻和訓練檔案清單 |
+| `scores.csv` | 校準、驗證及測試影像的原始分數與判定 |
+| `metrics.json` | 各集合張數、門檻、驗證與測試集標記數及比例 |
+
+批次根目錄的 `batch_summary.json` 彙整成功結果及失敗原因。某料號缺圖或資料有誤時，程式會繼續處理其餘料號，
+最後以狀態碼 1 結束。修正後可用單一元件指令補跑至新目錄，原批次摘要不會被更新。
+
+### 主 CLI 的 Folder 模式
+
 使用主 CLI 的 Folder 模式時，請另外指定 `--normal-dir train_ok --normal-test-dir test_ok`，
 有 NG 時指定 `--abnormal-dir test_ng`。主 CLI 有自己的驗證集切分設定，不會自動載入 cal_ok 或 val_ok。
 
