@@ -7,6 +7,7 @@ import random
 import re
 import shutil
 from collections import defaultdict
+from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -57,13 +58,42 @@ def allocate(groups: dict[str, list[Path]], counts: dict[str, int], rng: random.
                     yield split, path, key
 
 
+def resolve_counts(requested: dict[str, str], available: int) -> dict[str, int]:
+    """Round the combined quota half up, then assign the largest remainders."""
+    quotas = {}
+    percent = Fraction(0)
+    for name, value in requested.items():
+        if re.fullmatch(r"[0-9]+", value):
+            quotas[name] = Fraction(value)
+        elif re.fullmatch(r"[0-9]+(?:\.[0-9]+)?%", value):
+            rate = Fraction(value[:-1])
+            percent += rate
+            quotas[name] = available * rate / 100
+        else:
+            raise typer.BadParameter("Expected a count or percentage, e.g. 500 or 2.5%.",
+                                     param_hint=f"--{name.removesuffix('_ok')}-count")
+    if percent > 100:
+        raise typer.BadParameter("Combined percentages cannot exceed 100%.")
+    total = sum(quotas.values())
+    if total > available:
+        raise typer.BadParameter(f"Requested {float(total):g} OK images, found {available}.")
+    counts = {name: int(q) for name, q in quotas.items()}
+    extra = int(total + Fraction(1, 2)) - sum(counts.values())
+    ranked = sorted(quotas, key=lambda name: quotas[name] - counts[name], reverse=True)
+    for name in ranked[:extra]:
+        counts[name] += 1
+    if not any(counts.values()):
+        raise typer.BadParameter("Request at least one OK image after rounding.")
+    return counts
+
+
 def split(
     source: Path = typer.Option(..., exists=True, file_okay=False, help="OK image directory, scanned recursively."),
     output: Path = typer.Option(..., help="New dataset directory."),
-    train_count: int = typer.Option(..., min=0),
-    cal_count: int = typer.Option(0, min=0),
-    val_count: int = typer.Option(0, min=0),
-    test_count: int = typer.Option(0, min=0, help="Number of test OK images."),
+    train_count: str = typer.Option(..., help="OK image count or percentage, e.g. 500 or 2.5%."),
+    cal_count: str = typer.Option("0", help="OK image count or percentage, e.g. 500 or 2.5%."),
+    val_count: str = typer.Option("0", help="OK image count or percentage, e.g. 500 or 2.5%."),
+    test_count: str = typer.Option("0", help="OK image count or percentage, e.g. 500 or 2.5%."),
     strategy: str = typer.Option("random", "--strategy", "--method", help="random or group"),
     group_regex: str | None = typer.Option(None, help="Capture group ID from filename, e.g. '(LOT[0-9]+)'."),
     ng_source: Path | None = typer.Option(None, exists=True, file_okay=False, help="Copy all NG images to test_ng."),
@@ -71,10 +101,9 @@ def split(
     mode: str = typer.Option("copy", help="copy or symlink"),
     dry_run: bool = typer.Option(False, "--dry-run", help="Check allocation without writing files."),
 ):
-    """Split OK images by count. Group keeps each top-level folder together."""
+    """Split OK images by count or percent. Group keeps each top-level folder together."""
     strategy = strategy.lower()
-    counts = dict(train_ok=train_count, cal_ok=cal_count, val_ok=val_count, test_ok=test_count)
-    total = sum(counts.values())
+    requested = dict(train_ok=train_count, cal_ok=cal_count, val_ok=val_count, test_ok=test_count)
     source, output = source.resolve(), output.absolute()
     roots = [source]
     if ng_source:
@@ -84,8 +113,6 @@ def split(
         raise typer.BadParameter("Use --strategy random|group and --mode copy|symlink.")
     if group_regex is not None and strategy != "group":
         raise typer.BadParameter("--group-regex requires --strategy group.")
-    if not total:
-        raise typer.BadParameter("Request at least one OK image.")
     if output.exists() or output.is_symlink():
         raise typer.BadParameter("Output already exists. Choose a new directory.")
     if any(output.resolve().is_relative_to(root) for root in roots):
@@ -94,9 +121,8 @@ def split(
         raise typer.BadParameter("OK and NG directories must be disjoint.")
 
     paths = images(source)
-    unused = len(paths) - total
-    if unused < 0:
-        raise typer.BadParameter(f"Requested {total} OK images, found {len(paths)}.")
+    counts = resolve_counts(requested, len(paths))
+    unused = len(paths) - sum(counts.values())
     rng = random.Random(seed)
     rows = []
     if strategy == "random":
@@ -130,7 +156,7 @@ def split(
     counts["test_ng"] = len(ng)
     summary = dict(strategy=strategy, seed=seed, mode=mode, group_regex=group_regex,
                    source=str(source), ng_source=str(ng_source) if ng_source else None,
-                   counts=counts, unused_ok=unused)
+                   requested=requested, counts=counts, unused_ok=unused)
     typer.echo(json.dumps(summary, indent=2, ensure_ascii=False))
     if dry_run:
         return

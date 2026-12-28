@@ -74,6 +74,27 @@ class SplitTest(unittest.TestCase):
             self.assertEqual(len({r["split"] for r in rows if r["group"] == key}), 1)
         self.assertTrue((self.out / "test_ng/bad.png").is_symlink())
 
+    def test_percentages(self):
+        summary = json.loads(self.invoke("--train-count", "40%", "--cal-count", "20%",
+                                         "--val-count", "20%", "--test-count", "20%", "--dry-run"))
+        self.assertEqual(summary["counts"], dict(train_ok=5, cal_ok=3, val_ok=2, test_ok=2, test_ng=0))
+        self.assertEqual(summary["unused_ok"], 0)
+
+    def test_mixed(self):
+        summary = json.loads(self.invoke("--train-count", "3", "--cal-count", "12.5%", "--dry-run"))
+        self.assertEqual(summary["counts"]["cal_ok"], 2)
+        self.assertEqual(summary["unused_ok"], 7)
+
+    def test_group_percent(self):
+        self.invoke("--strategy", "group", "--train-count", "75%", "--test-count", "25%")
+        self.assertEqual({r["group"] for r in self.rows() if r["split"] == "test_ok"}, {"LOT2"})
+
+    def test_invalid_percent(self):
+        for value in ("-1%", "0.5", "abc%", "100.01%", "0.01%"):
+            self.invoke("--train-count", value, error=True)
+        self.invoke("--train-count", "60%", "--test-count", "41%", error=True)
+        self.invoke("--train-count", "10", "--test-count", "25%", error=True)
+
     def test_invalid(self):
         self.invoke("--train-count", "13", error=True)
         self.invoke("--train-count", "-1", error=True)

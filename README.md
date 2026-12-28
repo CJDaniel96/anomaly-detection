@@ -62,6 +62,23 @@ uv run main.py --help         # 直接執行入口檔
 從單一料號的 OK 目錄遞迴讀取 PNG、JPG、JPEG、BMP、TIF、TIFF，保留原本的子目錄和檔名。
 依副檔名選檔，請先確認良品標籤及圖片品質。每個檔案視為一張，內容相同的不同檔案不會自動去重。
 
+### 以百分比或張數切分
+
+Random 和 Group 都接受整數張數或帶有 `%` 的百分比，可混用。
+例如 20,000 張 OK 可分為 500 張訓練、5,000 張校準、4,500 張驗證和 10,000 張測試。
+
+```bash
+uv run anomaly-detect split --strategy random \
+  --source raw_data/R0603/OK --output datasets/R0603_random \
+  --train-count 2.5% --cal-count 25% --val-count 22.5% --test-count 50% \
+  --seed 42 --dry-run
+```
+
+百分比一律以來源全部 OK 張數為分母，NG 不計入。混用時固定張數也占用總額，總需求不可超過來源張數。
+先將需求總數四捨五入，再將各集合無條件捨去後的差額依小數餘額由大到小補齊。
+餘額相同時依 train、cal、val、test 順序分配。合計 100% 時會用完全部 OK。
+Group 必須能用完整群組湊出換算後的各集合張數。
+
 ### Random 隨機抽圖
 
 ```bash
