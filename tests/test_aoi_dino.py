@@ -73,3 +73,29 @@ class TrainingTest(unittest.TestCase):
         self.assertIn("A", summary["errors"])
         self.assertFalse((self.out / "A").exists())
         self.assertTrue((self.out / "B/bank.pt").exists())
+
+
+class RegroupTest(unittest.TestCase):
+    def test_augmented_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for split, prefix in [("train_ok", "00115"), ("cal_ok", "00065"), ("test_ok", "00073")]:
+                (root / split).mkdir()
+                for i in range(10):
+                    path = root / split / f"aug_{prefix}_crop{i}.jpg"
+                    path.write_bytes(bytes([i, int(split == "test_ok")]))
+            with self.assertRaisesRegex(ValueError, "Duplicate across splits"):
+                aoi_dino.load_groups(root)
+            groups, report = aoi_dino.load_groups(root, 42)
+            self.assertEqual(report["duplicates_removed"], 10)
+            self.assertEqual((groups, report), aoi_dino.load_groups(root, 42))
+            ownership = {}
+            for split, paths in groups.items():
+                for path in paths:
+                    crop = path.name.split("_", 2)[2]
+                    self.assertEqual(ownership.setdefault(crop, split), split)
+            self.assertEqual(len(ownership), 10)
+            (root / "test_ng").mkdir()
+            (root / "test_ng/bad.jpg").write_bytes(bytes([1, 1]))
+            with self.assertRaisesRegex(ValueError, "Conflicting OK/NG"):
+                aoi_dino.load_groups(root, 42)

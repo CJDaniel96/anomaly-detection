@@ -4,6 +4,8 @@ import csv
 import hashlib
 import json
 import math
+import random
+import re
 import sys
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -27,18 +29,85 @@ def prepare(path, size):
     return F.normalize(x, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]).unsqueeze(0)
 
 
-def load_groups(root):
+AUG_PREFIX = re.compile(r"^(?:aug_[0-9]+_)+", re.IGNORECASE)
+
+
+def regroup_ok(groups, seed):
+    """Keep derivatives of a crop together, including byte-identical aliases."""
+    weights = {k: len(v) for k, v in groups.items() if k != "test_ng" and v}
+    parents = {}
+    digests = {}
+    unique = {}
+
+    def find(key):
+        parents.setdefault(key, key)
+        while key != parents[key]:
+            parents[key] = parents[parents[key]]
+            key = parents[key]
+        return key
+
+    # Prefer an original over an identical augmented copy.
+    paths = sorted((p for k in weights for p in groups[k]),
+                   key=lambda p: (bool(AUG_PREFIX.match(p.name)), p))
+    augmented_names = {AUG_PREFIX.sub("", p.name) for p in paths if AUG_PREFIX.match(p.name)}
+    for path in paths:
+        key = AUG_PREFIX.sub("", path.name)
+        # Ordinary filenames such as 001.png can repeat across LOT folders.
+        if not AUG_PREFIX.match(path.name) and key not in augmented_names:
+            key = path
+        digest = hashlib.sha256(path.read_bytes()).digest()
+        first = digests.setdefault(digest, key)
+        parents[find(key)] = find(first)
+        unique.setdefault(digest, path)
+
+    for path in groups["test_ng"]:
+        digest = hashlib.sha256(path.read_bytes()).digest()
+        if digest in unique:
+            raise ValueError(f"Conflicting OK/NG labels: {unique[digest]} and {path}")
+
+    families = {}
+    for digest, path in unique.items():
+        families.setdefault(find(digests[digest]), []).append(path)
+    batches = list(families.values())
+    if len(batches) < len(weights):
+        raise ValueError(f"Only {len(batches)} independent OK crops for {len(weights)} splits. "
+                         "Collect more originals or reduce the number of splits.")
+    random.Random(seed).shuffle(batches)
+    # Preserve the original proportions at crop level with at least one per split.
+    quotas = {k: len(batches) * w / len(paths) for k, w in weights.items()}
+    counts = {k: 1 for k in weights}
+    for _ in range(len(batches) - len(weights)):
+        key = max(weights, key=lambda k: quotas[k] - counts[k])
+        counts[key] += 1
+
+    result = {k: [] for k in groups}
+    result["test_ng"] = groups["test_ng"]
+    for key, count in counts.items():
+        for _ in range(count):
+            family = batches.pop()
+            result[key].extend(family if key == "train_ok" else family[:1])
+    print(f"Regrouped {len(paths)} OK files into {len(families)} independent groups: {counts}")
+    return result, dict(seed=seed, input_ok=weights, source_groups=counts,
+                        duplicates_removed=len(paths) - len(unique))
+
+
+def load_groups(root, regroup_seed=None):
     groups = {k: files(root / k) for k in ("train_ok", "cal_ok", "val_ok", "test_ok", "test_ng")}
+    report = None
+    if regroup_seed is not None:
+        groups, report = regroup_ok(groups, regroup_seed)
     seen = {}
     for group, paths in groups.items():
         if not paths and group in ("train_ok", "cal_ok", "test_ok"):
             raise ValueError(f"No images in {root / group}")
+        if report is not None:
+            continue  # OK files already deduplicated and checked against NG.
         for path in paths:
             key = hashlib.sha256(path.read_bytes()).digest()
             if key in seen and seen[key][0] != group:
                 raise ValueError(f"Duplicate across splits: {seen[key][1]} and {path}")
             seen[key] = (group, path)
-    return groups
+    return groups, report
 
 
 def save_json(path, value):
@@ -46,8 +115,8 @@ def save_json(path, value):
 
 
 @torch.inference_mode()
-def train_component(root, out, size, quantile, device):
-    groups = load_groups(root)
+def train_component(root, out, size, quantile, device, regroup_seed=None):
+    groups, report = load_groups(root, regroup_seed)
     # A fresh model keeps the memory bank and embedding store local to this part.
     model = AnomalyDINOModel().to(device)
     model.train()
@@ -71,6 +140,8 @@ def train_component(root, out, size, quantile, device):
                 encoder=model.encoder_name, train_ok=[str(p.relative_to(root)) for p in groups["train_ok"]])
     metrics = dict(component=root.name, threshold=threshold, counts={k: len(v) for k, v in groups.items()},
                    flagged={}, flagged_rate={})
+    if report:
+        metrics["regroup"] = report
     for group in ("val_ok", "test_ok", "test_ng"):
         flags = [s > threshold for g, _, s in rows if g == group]
         if flags:
@@ -100,6 +171,9 @@ def main(argv=None):
     parser.add_argument("root", type=Path, help="Component directory or parent of component directories")
     parser.add_argument("--multi-component", action="store_true",
                         help="Train each direct component subdirectory independently")
+    parser.add_argument("--regroup-augmented", action="store_true",
+                        help="Reassign OK images by original crop, stripping aug_NUMBER_ prefixes")
+    parser.add_argument("--seed", type=int, default=42, help="Seed for --regroup-augmented")
     parser.add_argument("--size", type=int, default=252)
     parser.add_argument("--quantile", type=float, default=0.99)
     parser.add_argument("--out", type=Path)
@@ -115,9 +189,10 @@ def main(argv=None):
     if out.resolve().is_relative_to(root):
         parser.error("Choose --out outside the dataset directory.")
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    regroup_seed = args.seed if args.regroup_augmented else None
     if not args.multi_component:
         try:
-            train_component(root, out, args.size, args.quantile, device)
+            train_component(root, out, args.size, args.quantile, device, regroup_seed)
         except (ValueError, OSError) as exc:
             parser.error(str(exc))
         return
@@ -131,7 +206,7 @@ def main(argv=None):
     for index, part in enumerate(parts, 1):
         print(f"[{index}/{len(parts)}] {part.name}", flush=True)
         try:
-            result = train_component(part, out / part.name, args.size, args.quantile, device)
+            result = train_component(part, out / part.name, args.size, args.quantile, device, regroup_seed)
         except (OSError, RuntimeError, ValueError) as exc:
             summary["errors"][part.name] = str(exc)
             print(f"{part.name} failed: {exc}", file=sys.stderr)

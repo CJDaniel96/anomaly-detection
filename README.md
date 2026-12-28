@@ -184,6 +184,20 @@ uv run examples/aoi_dino.py datasets/run01 --multi-component \
 批次根目錄的 `batch_summary.json` 彙整成功結果及失敗原因。某料號缺圖或資料有誤時，程式會繼續處理其餘料號，
 最後以狀態碼 1 結束。修正後可用單一元件指令補跑至新目錄，原批次摘要不會被更新。
 
+### 已經先做影像增強又隨機切分時
+
+若 `aug_00115_crop.jpg` 與 `aug_00065_crop.jpg` 跨集合重複，且原有測試集尚未用於調參，可重新分配：
+
+```bash
+uv run examples/aoi_dino.py datasets/run01 --multi-component --regroup-augmented --seed 42 --out results/regroup01
+```
+
+每個料號在記憶體中重新合併所有 OK 集合（含 test_ok），按去掉 `aug_數字_` 前綴的檔名和檔案內容分組，
+依原各集合張數比例分派來源群組。內容完全相同的 OK 僅保留一份。訓練使用分到的所有不同版本，
+校準、驗證、測試每組只取一張，優先使用原圖，沒有原圖時仍可能採用增強圖。test_ng 不重分，OK/NG 內容衝突會停止該料號。
+實際分配請看 config.json 的 train_ok 和 scores.csv 的 split 欄，原始路徑保留不變。metrics.json 的 regroup 記錄來源群組和去重統計。
+若有固定測試集或需要 LOT 隔離，請勿使用此選項。正式評估請先切分原圖，只增強 train_ok，並用獨立未增強影像驗證。
+
 ### 主 CLI 的 Folder 模式
 
 使用主 CLI 的 Folder 模式時，請另外指定 `--normal-dir train_ok --normal-test-dir test_ok`，
